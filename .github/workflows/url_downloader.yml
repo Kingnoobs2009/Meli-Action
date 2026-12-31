@@ -1,152 +1,124 @@
-name: "دانلودر لینک مستقیم"
-
+name: دانلودر لینک مستقیم
 on:
   workflow_dispatch:
     inputs:
       file_url:
-        description: "Direct File URL"
+        description: Public HTTP(S) file URL
+        type: string
         required: true
-        type: string
-
-      zip_password:
-        description: "Password for archive (leave empty for no password)"
-        required: false
-        default: ""
-        type: string
-
       max_part_mb:
-        description: "Maximum size per part (MB)"
-        required: false
-        default: "90"
+        description: Part size in MiB. Git output is capped at 90 MiB per part.
         type: string
-
+        default: '90'
       upload_method:
-        description: "Upload Method"
-        required: true
-        default: "repository"
+        description: Output destination. Files are public.
         type: choice
-        options:
-          - repository
-          - release
-
+        options: [artifact, repository, release]
+        default: artifact
       release_tag:
-        description: "Release Tag"
-        required: false
-        default: ""
+        description: Optional new release tag
         type: string
+        required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  direct-download:
+  archive:
     runs-on: ubuntu-latest
     timeout-minutes: 40
-
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y p7zip-full curl
-
-      - name: Download File
-        id: download
-        shell: bash
-        run: |
-          mkdir -p temp_dl
-
-          FILE_URL="${{ github.event.inputs.file_url }}"
-
-          FILENAME=$(basename "$FILE_URL" | cut -d'?' -f1)
-          FILENAME=$(echo "$FILENAME" | sed 's/[^a-zA-Z0-9._() -]/_/g')
-
-          echo "Downloading: $FILENAME"
-
-          curl -L --fail --retry 3 \
-            -o "temp_dl/$FILENAME" \
-            "$FILE_URL"
-
-          echo "filename=$FILENAME" >> "$GITHUB_OUTPUT"
-          echo "filepath=temp_dl/$FILENAME" >> "$GITHUB_OUTPUT"
-
-      - name: Create Split Archive
-        id: archive
-        shell: bash
-        run: |
-          FILEPATH="${{ steps.download.outputs.filepath }}"
-          PASS="${{ github.event.inputs.zip_password }}"
-          THRESH_MB="${{ github.event.inputs.max_part_mb }}"
-
-          if [[ -z "$THRESH_MB" || "$THRESH_MB" -le 0 || "$THRESH_MB" -gt 1900 ]]; then
-            THRESH_MB=1800
-          fi
-
-          BASENAME=$(basename "$FILEPATH")
-
-          cd temp_dl || exit 1
-
-          ARCHIVE_BASE="${BASENAME%.*}_$(date +%Y%m%d_%H%M%S)"
-
-          if [ -n "$PASS" ]; then
-            7z a -p"$PASS" -mhe=on -mx=3 -v${THRESH_MB}m "${ARCHIVE_BASE}.7z" "$BASENAME"
-          else
-            7z a -mx=3 -v${THRESH_MB}m "${ARCHIVE_BASE}.7z" "$BASENAME"
-          fi
-
-          if [ -f "${ARCHIVE_BASE}.7z.001" ] && [ ! -f "${ARCHIVE_BASE}.7z.002" ]; then
-            mv "${ARCHIVE_BASE}.7z.001" "${ARCHIVE_BASE}.7z"
-          fi
-
-          echo "archive_name=${ARCHIVE_BASE}.7z" >> "$GITHUB_OUTPUT"
-
-          cd ..
-
-      - name: Get Current Date
-        id: get_date
-        shell: bash
-        run: |
-          echo "date=$(date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
-
-      - name: Push to Repository
-        if: github.event.inputs.upload_method == 'repository'
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          mkdir -p downloads
-
-          mv temp_dl/* downloads/ 2>/dev/null || true
-
-          git add downloads/
-
-          git commit -m "Direct Download: ${{ steps.download.outputs.filename }} [skip ci]" || echo "Nothing to commit"
-
-          git push
-
-      - name: Upload to GitHub Releases
-        if: github.event.inputs.upload_method == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || format('direct-{0}', github.run_number) }}
-          name: Direct Download Release
-          body: |
-            Direct download completed.
-
-            File: ${{ steps.download.outputs.filename }}
-            Date: ${{ steps.get_date.outputs.date }}
-          files: temp_dl/*
-
+      - name: Install 7-Zip
+        run: sudo apt-get update -qq && sudo apt-get install -y 7zip
+      - name: Fetch public file
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Cleanup
-        if: always()
-        shell: bash
+          SOURCE: ${{ inputs.file_url }}
         run: |
-          rm -rf temp_dl
+          set -euo pipefail
+          mkdir incoming
+          python3 - <<'PY'
+          import os, re
+          from urllib.parse import urlsplit, unquote
+          url = urlsplit(os.environ["SOURCE"])
+          if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password:
+              raise SystemExit("Use a public HTTP(S) file URL")
+          name = re.sub(r"[^a-zA-Z0-9._-]", "_", unquote(url.path.split("/")[-1]))[:120].strip("._-") or "download.bin"
+          with open(os.environ["GITHUB_ENV"], "a") as handle:
+              print("FILE_NAME=" + name, file=handle)
+          PY
+      - name: Create a separate archive
+        env:
+          SOURCE: ${{ inputs.file_url }}
+          PART: ${{ inputs.max_part_mb }}
+          METHOD: ${{ inputs.upload_method }}
+          PASSWORD: ${{ secrets.ARCHIVE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ "$PART" =~ ^[0-9]{1,4}$ ]] || { echo "::error::Invalid part size"; exit 1; }
+          size=$((10#$PART))
+          if (( size == 0 || size > 1900 )); then size=1800; fi
+          if [[ "$METHOD" == repository && "$size" -gt 90 ]]; then size=90; fi
+          curl --fail --silent --show-error --location --connect-timeout 20 --max-time 1800 \
+            --retry 3 --proto '=http,https' --proto-redir '=http,https' --globoff \
+            -o "incoming/$FILE_NAME" -- "$SOURCE"
+          test -s "incoming/$FILE_NAME"
+          mkdir bundles
+          cmd=$(command -v 7zz || command -v 7z)
+          args=()
+          if [[ -n "$PASSWORD" ]]; then args+=("-p$PASSWORD" -mhe=on); fi
+          cd incoming
+          "$cmd" a -t7z -mx=1 "-v${size}m" "${args[@]}" "../bundles/$FILE_NAME.7z" "$FILE_NAME"
+          cd ../bundles
+          if [[ -f "$FILE_NAME.7z.001" && ! -e "$FILE_NAME.7z.002" ]]; then
+            mv "$FILE_NAME.7z.001" "$FILE_NAME.7z"
+          fi
+          sha256sum -- *.7z* > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: direct-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bundles/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    if: inputs.upload_method != 'artifact'
+    needs: archive
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.upload_method == 'repository'
+        with:
+          sparse-checkout: |
+            /README.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: direct-${{ github.run_id }}-${{ github.run_attempt }}
+          path: bundles
+      - name: Verify archive
+        run: cd bundles && sha256sum -c SHA256SUMS
+      - name: Publish only archive parts
+        if: inputs.upload_method == 'repository'
+        run: |
+          set -euo pipefail
+          destination="downloads/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$destination"
+          cp bundles/* "$destination/"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add --sparse -- "$destination"
+          git commit -m "Publish direct archive $GITHUB_RUN_ID [skip ci]"
+          git push origin HEAD:"$GITHUB_REF_NAME"
+      - name: Create a new release
+        if: inputs.upload_method == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag=${TAG:-direct-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
+          [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,90}$ ]] || exit 1
+          gh release create "$tag" bundles/* -R "$GITHUB_REPOSITORY" --title "$tag" --notes "Archive parts and SHA256SUMS"

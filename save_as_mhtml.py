@@ -1,69 +1,40 @@
-import asyncio
-import zipfile
-import os
-import re
-import sys
+"""Save one public webpage as a compressed MHTML snapshot."""
 import argparse
-from pyppeteer import launch
-from urllib.parse import urlparse
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+from zipfile import ZipFile, ZIP_DEFLATED
+from playwright.sync_api import sync_playwright
 
-def sanitize_filename(name: str) -> str:
-    """Remove invalid characters for filenames."""
-    return re.sub(r'[\\/*?:"<>|]', "_", name)
-
-async def save_mhtml(url: str, output_file: str):
-    """Save webpage as MHTML."""
-    browser = await launch(headless=True, args=['--no-sandbox'])
-    page = await browser.newPage()
-    await page.goto(url, waitUntil='networkidle0')
-    mhtml_data = await page._client.send('Page.captureSnapshot', {})
-    with open(output_file, 'wb') as f:
-        f.write(mhtml_data['data'].encode())
-    await browser.close()
 
 def main():
-    parser = argparse.ArgumentParser(description="Download a webpage as MHTML.")
-    parser.add_argument("--url", required=True, help="URL of the page to download")
-    parser.add_argument("--title", help="Optional title for the output file (without extension)")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", required=True)
+    parser.add_argument("--title", default="")
     args = parser.parse_args()
+    target = urlsplit(args.url)
+    if target.scheme not in ("http", "https") or not target.hostname or target.username or target.password:
+        raise SystemExit("A public HTTP(S) URL is required")
+    name = re.sub(r"[^\w.-]+", "_", args.title or target.hostname)[:90].strip("._-") or "webpage"
+    with sync_playwright() as runtime:
+        browser = runtime.chromium.launch()
+        try:
+            page = browser.new_page()
+            response = page.goto(args.url, wait_until="domcontentloaded", timeout=45000)
+            if response is None or not response.ok:
+                raise SystemExit("Could not load the requested page")
+            page.wait_for_load_state("load", timeout=30000)
+            session = page.context.new_cdp_session(page)
+            snapshot = session.send("Page.captureSnapshot", {"format": "mhtml"})["data"]
+            if not snapshot.strip():
+                raise SystemExit("Chromium returned an empty snapshot")
+        finally:
+            browser.close()
+    output = Path("download")
+    output.mkdir(exist_ok=True)
+    with ZipFile(output / f"{name}.zip", "w", ZIP_DEFLATED) as archive:
+        archive.writestr(f"{name}.mhtml", snapshot.encode("utf-8"))
 
-    # Determine output filename
-    if args.title:
-        base_name = sanitize_filename(args.title)
-    else:
-        parsed = urlparse(args.url)
-        path = parsed.path.strip('/').replace('/', '_')
-        if path:
-            base_name = sanitize_filename(path)
-        else:
-            base_name = sanitize_filename(parsed.netloc)
-        if not base_name:
-            base_name = "webpage"
-
-    mhtml_filename = f"{base_name}.mhtml"
-    zip_filename = f"{base_name}.zip"
-
-    # Create download directory
-    download_dir = "download"
-    os.makedirs(download_dir, exist_ok=True)
-
-    # Temporary folder for MHTML
-    os.makedirs("temp", exist_ok=True)
-    mhtml_path = os.path.join("temp", mhtml_filename)
-
-    print(f"Downloading {args.url} → {mhtml_filename}")
-    asyncio.run(save_mhtml(args.url, mhtml_path))
-
-    # Create ZIP inside download folder
-    zip_path = os.path.join(download_dir, zip_filename)
-    with zipfile.ZipFile(zip_path, 'w') as zf:
-        zf.write(mhtml_path, arcname=mhtml_filename)
-
-    # Cleanup temp
-    import shutil
-    shutil.rmtree("temp", ignore_errors=True)
-
-    print(f"✅ Created {zip_path} (contains {mhtml_filename})")
 
 if __name__ == "__main__":
     main()
