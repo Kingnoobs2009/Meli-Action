@@ -7,7 +7,7 @@ class Options(unittest.TestCase):
         url = 'https://youtu.be/example1234'
         args = command(dict(video_url=url, desired_quality="720p"))
         self.assertEqual(args[-2:], ["--", url])
-        self.assertIn("bv*[height<=720]+ba/b[height<=720]", args)
+        self.assertIn("bv*[height<=720]+ba/b[height<=720]/bv[height<=720]", args)
         self.assertIn('--no-playlist', args)
 
     def test_options(self):

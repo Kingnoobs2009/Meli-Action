@@ -139,7 +139,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: /scripts/video.py
+          sparse-checkout: |
+            /scripts/video.py
+            /scripts/checked_download.py
+            /scripts/test_video.py
+            /scripts/test_checked_download.py
           sparse-checkout-cone-mode: false
       - uses: actions/setup-python@v7
         with:
@@ -149,11 +153,16 @@ jobs:
           deno-version: v2.x
       - name: Install media tools
         run: |
-          python -m pip install --upgrade "yt-dlp[default]"
-          if ! command -v ffmpeg >/dev/null; then
+          python -m pip install --upgrade --pre "yt-dlp[default]"
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y ffmpeg
           fi
+          yt-dlp --version
+          deno --version
+          ffprobe -version | head -n 1
+      - name: Check URL parsing, local transfer and media validation
+        run: cd scripts && python -m unittest -v test_checked_download test_video
       - name: Fetch public video
         env:
           OPTIONS: ${{ toJSON(inputs) }}

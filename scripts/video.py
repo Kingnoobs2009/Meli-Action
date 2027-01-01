@@ -6,6 +6,8 @@ import re
 import subprocess
 from urllib.parse import urlsplit
 
+from checked_download import download, run
+
 
 def command(opts):
     link = opts["video_url"].strip()
@@ -14,7 +16,7 @@ def command(opts):
         raise ValueError("Enter a public HTTPS YouTube URL")
     args = ["yt-dlp", "--ignore-config", "--restrict-filenames", "--retries", "3",
             "--fragment-retries", "3", "-o", "release_files/%(title).90s_%(id)s.%(ext)s"]
-    quality = str(opts.get("desired_quality") or opts.get("video_quality", "720")).split()[0]
+    quality = (str(opts.get("desired_quality") or opts.get("video_quality") or "720").strip() or "720").split()[0]
     if opts.get("output_format", "").startswith("mp3"):
         rate = str(opts.get("audio_quality") or quality).removesuffix("kbps")
         if rate not in {"64", "128", "192", "320"}:
@@ -27,7 +29,7 @@ def command(opts):
         if quality not in {"best", "144", "360", "480", "720", "1080", "2160"}:
             raise ValueError("Unsupported video quality")
         cap = "" if quality == "best" else f"[height<={quality}]"
-        args += ["-f", f"bv*{cap}+ba/b{cap}"]
+        args += ["-f", f"bv*{cap}+ba/b{cap}/bv{cap}"]
         codec = {"h264 (MP4 compatible)": "avc", "vp9": "vp9", "av1": "av01"}.get(opts.get("video_codec"))
         if codec:
             args += ["-S", "vcodec:" + codec]
@@ -78,8 +80,13 @@ def split_files(opts):
             path.unlink()
 
 
-if __name__ == "__main__":
+def main():
     options = json.loads(os.environ["OPTIONS"])
     Path("release_files").mkdir(exist_ok=True)
-    subprocess.run(command(options), check=True)
+    args = command(options)
+    download(args, "release_files", audio_only="-x" in args)
     split_files(options)
+
+
+if __name__ == "__main__":
+    run(main)
