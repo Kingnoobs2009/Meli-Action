@@ -9,6 +9,10 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 
+class PublicPostError(ValueError):
+    """Fixed diagnostic messages that do not contain temporary media URLs."""
+
+
 def public_post(link):
     parsed = urlsplit(link)
     match = re.fullmatch(r"/(?:s/)?([A-Za-z0-9_]{3,32})/([1-9][0-9]*)/?", parsed.path)
@@ -21,7 +25,7 @@ def media_urls(html, post):
     page = BeautifulSoup(html, "html.parser")
     node = next((e for e in page.select("[data-post]") if e.get("data-post", "").lower() == post.lower()), None)
     if not node:
-        raise ValueError("Requested public post unavailable")
+        raise PublicPostError("Requested public post unavailable")
     links = [e[a] for selector, a in (("video[src], video source[src]", "src"),
                                       ("a.tgme_widget_message_document_wrap[href]", "href"))
              for e in node.select(selector)]
@@ -38,7 +42,7 @@ def media_urls(html, post):
                 and link not in result):
             result.append(link)
     if not result:
-        raise ValueError("No supported public media in this widget")
+        raise PublicPostError("No public attachment in this post. Choose a post with a photo, video or document instead of a link preview.")
     return result
 
 
@@ -46,7 +50,7 @@ def save(session, url, prefix):
     with session.get(url, stream=True, allow_redirects=False, timeout=(10, 45)) as response:
         mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
         if response.status_code != 200 or mime in ("text/html", "application/json", "application/xhtml+xml"):
-            raise ValueError("Telegram returned no complete file")
+            raise PublicPostError("Telegram returned no complete file")
         ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
                "video/mp4": ".mp4", "application/pdf": ".pdf"}.get(mime, ".bin")
         dest = prefix.with_suffix(ext)
@@ -55,10 +59,10 @@ def save(session, url, prefix):
             with tmp.open("xb") as out:
                 for block in response.iter_content(256 * 1024):
                     if out.tell() + len(block) > 1024**3:
-                        raise ValueError("File exceeds the 1 GiB limit")
+                        raise PublicPostError("File exceeds the 1 GiB limit")
                     out.write(block)
             if not tmp.stat().st_size:
-                raise ValueError("Empty response")
+                raise PublicPostError("Empty response")
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
@@ -78,12 +82,13 @@ def main():
             try:
                 page = session.get(f"https://t.me/{post}?embed=1", timeout=(10, 25), allow_redirects=False)
                 if page.status_code != 200:
-                    raise ValueError("Public post is unavailable")
+                    raise PublicPostError("Public post is unavailable")
                 for index, url in enumerate(media_urls(page.content, post), 1):
                     save(session, url, output / f"{post.replace('/', '_')}_{index}")
             except (ValueError, requests.RequestException, OSError) as exc:
                 failures += 1
-                print(f"::warning::{post} could not be fully retrieved ({type(exc).__name__})")
+                reason = str(exc) if isinstance(exc, PublicPostError) else type(exc).__name__
+                print(f"::warning::{post}: {reason}")
     if failures:
         raise SystemExit(f"{failures} post(s) failed. Check public availability and the widget format.")
 

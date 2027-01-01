@@ -19,6 +19,14 @@ class PublicPosts(TestCase):
         </div>"""
         self.assertEqual(len(media_urls(html, "ABC/9")), 2)
 
+    def test_no_attachment_for_avatar_and_link_preview(self):
+        html = """<div data-post="abc/4">
+        <img src="https://cdn1.telesco.pe/avatar.jpg">
+        <a class="tgme_widget_message_link_preview" style="background:url(https://cdn2.telesco.pe/cover.jpg)"></a>
+        </div>"""
+        with self.assertRaisesRegex(ValueError, "No public attachment"):
+            media_urls(html, "abc/4")
+
     def test_missing_or_foreign(self):
         for html in ["", '<div data-post="abc/9"><video src="https://example.org/v"></video></div>']:
             with self.assertRaises(ValueError):
